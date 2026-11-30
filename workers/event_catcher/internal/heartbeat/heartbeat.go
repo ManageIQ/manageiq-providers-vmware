@@ -1,10 +1,4 @@
-// Package heartbeat implements the two liveness mechanisms used by ManageIQ core:
-//
-//   - systemd sd_notify datagrams (when NOTIFY_SOCKET is set)
-//   - epoch-seconds written to WORKER_HEARTBEAT_FILE (when that env var is set)
-//
-// When neither variable is set the package is a no-op, which is normal for local development.
-// See README.md "Worker Contract & Behavior".
+// Package heartbeat signals liveness via sd_notify or WORKER_HEARTBEAT_FILE; no-op with neither.
 package heartbeat
 
 import (
@@ -16,7 +10,6 @@ import (
 	"time"
 )
 
-// Beater sends liveness signals.
 type Beater struct {
 	mode          mode
 	socketPath    string
@@ -27,13 +20,11 @@ type Beater struct {
 type mode int
 
 const (
-	modeNoop     mode = iota
-	modeSDNotify      // NOTIFY_SOCKET is set
-	modeFile          // WORKER_HEARTBEAT_FILE is set
+	modeNoop mode = iota
+	modeSDNotify
+	modeFile
 )
 
-// New reads the environment and returns a Beater configured for the current environment.
-// timeout is the heartbeat_timeout value from config (seconds), used when writing the file.
 func New(timeout int) *Beater {
 	if sock := os.Getenv("NOTIFY_SOCKET"); sock != "" {
 		return &Beater{mode: modeSDNotify, socketPath: sock, timeout: timeout}
@@ -44,7 +35,6 @@ func New(timeout int) *Beater {
 	return &Beater{mode: modeNoop}
 }
 
-// Ready signals that the worker is ready and its main loop has started (sd_notify READY=1).
 func (b *Beater) Ready() error {
 	if b.mode == modeSDNotify {
 		return b.notify("READY=1")
@@ -52,10 +42,6 @@ func (b *Beater) Ready() error {
 	return nil
 }
 
-// Beat is called after every WaitForUpdatesEx return (including empty timeouts).
-//   - sd_notify mode: sends WATCHDOG=1
-//   - file mode: writes "now + timeout" epoch seconds to the heartbeat file
-//   - no-op mode: does nothing
 func (b *Beater) Beat() error {
 	switch b.mode {
 	case modeSDNotify:
@@ -67,7 +53,6 @@ func (b *Beater) Beat() error {
 	return nil
 }
 
-// Stopping sends sd_notify STOPPING=1.
 func (b *Beater) Stopping() error {
 	if b.mode == modeSDNotify {
 		return b.notify("STOPPING=1")
@@ -75,8 +60,7 @@ func (b *Beater) Stopping() error {
 	return nil
 }
 
-// notify sends a single datagram to the NOTIFY_SOCKET.
-// A leading '@' in the path means an abstract socket (Linux); replace it with a null byte.
+// A leading '@' marks an abstract socket, which Go addresses with a leading null byte.
 func (b *Beater) notify(payload string) error {
 	addr := b.socketPath
 	if strings.HasPrefix(addr, "@") {
@@ -89,6 +73,6 @@ func (b *Beater) notify(payload string) error {
 	}
 	defer conn.Close()
 
-	_, err = fmt.Fprint(conn, payload)
+	_, err = conn.Write([]byte(payload))
 	return err
 }

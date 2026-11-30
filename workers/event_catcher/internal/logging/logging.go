@@ -1,24 +1,11 @@
-// Package logging sets up a log/slog logger that matches the ManageIQ logging conventions.
-//
-// Three modes, selected by environment variable:
-//
-//   - CONTAINER set: one JSON object per line with keys @timestamp, hostname, pid, tid,
-//     service, level, message.  Level strings: debug, info, warning, err, crit.
-//   - APPLIANCE set: plain text on stdout (journald captures stdout from the unit).
-//   - otherwise: human-readable text on stdout (for local development).
-//
-// All messages produced via [Logger] include the MIQ(...) prefix required by existing
-// log searches in ManageIQ Core.
+// Package logging builds a slog logger: ManageIQ-style JSON when CONTAINER is set, else text.
 package logging
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"runtime"
+	"strings"
 	"time"
 )
 
@@ -27,78 +14,60 @@ const (
 	service   = "evm"
 )
 
-// New returns a *slog.Logger configured for the current environment.
-func New() *slog.Logger {
-	h := newHandler(os.Stdout)
-	return slog.New(h)
+func New(level slog.Level) *slog.Logger {
+	return NewWithWriter(os.Stdout, level)
 }
 
-func newHandler(w io.Writer) slog.Handler {
-	if os.Getenv("CONTAINER") != "" {
-		return &jsonHandler{w: w}
+func NewWithWriter(w io.Writer, level slog.Level) *slog.Logger {
+	if os.Getenv("CONTAINER") == "" {
+		return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
 	}
-	opts := &slog.HandlerOptions{Level: slog.LevelDebug}
-	return slog.NewTextHandler(w, opts)
+
+	hostname, _ := os.Hostname()
+	pid := os.Getpid()
+	h := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level, ReplaceAttr: replaceAttr})
+	// Go has no thread id; tid mirrors pid for consumers expecting the key.
+	return slog.New(h.WithAttrs([]slog.Attr{
+		slog.String("hostname", hostname),
+		slog.Int("pid", pid),
+		slog.Int("tid", pid),
+		slog.String("service", service),
+	}))
 }
 
-// NewWithWriter creates a logger writing to w.
-func NewWithWriter(w io.Writer) *slog.Logger {
-	return slog.New(newHandler(w))
+// ParseLevel maps a Ruby Logger level name; anything unrecognised is info, as in core.
+func ParseLevel(name string) slog.Level {
+	switch strings.ToLower(name) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	case "fatal", "unknown":
+		return slog.LevelError + 4
+	default:
+		return slog.LevelInfo
+	}
 }
 
-// Msg prepends the MIQ prefix to a message string.
 func Msg(msg string) string {
 	return miqPrefix + msg
 }
 
-// jsonHandler emits one JSON object per line matching ManageIQ::Loggers::JSONLogger.
-type jsonHandler struct {
-	w     io.Writer
-	attrs []slog.Attr
-	group string
-}
-
-func (h *jsonHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
-
-func (h *jsonHandler) Handle(_ context.Context, r slog.Record) error {
-	hostname, _ := os.Hostname()
-
-	obj := map[string]interface{}{
-		"@timestamp": r.Time.UTC().Format(time.RFC3339Nano),
-		"hostname":   hostname,
-		"pid":        os.Getpid(),
-		"tid":        goroutineID(),
-		"service":    service,
-		"level":      mapLevel(r.Level),
-		"message":    r.Message,
+func replaceAttr(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) > 0 {
+		return a
 	}
-
-	r.Attrs(func(a slog.Attr) bool {
-		obj[a.Key] = a.Value.Any()
-		return true
-	})
-	for _, a := range h.attrs {
-		obj[a.Key] = a.Value.Any()
+	switch a.Key {
+	case slog.TimeKey:
+		return slog.String("@timestamp", a.Value.Time().UTC().Format(time.RFC3339Nano))
+	case slog.MessageKey:
+		a.Key = "message"
+	case slog.LevelKey:
+		a.Value = slog.StringValue(mapLevel(a.Value.Any().(slog.Level)))
 	}
-
-	b, err := json.Marshal(obj)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	_, err = h.w.Write(b)
-	return err
-}
-
-func (h *jsonHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	merged := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(merged, h.attrs)
-	copy(merged[len(h.attrs):], attrs)
-	return &jsonHandler{w: h.w, attrs: merged, group: h.group}
-}
-
-func (h *jsonHandler) WithGroup(name string) slog.Handler {
-	return &jsonHandler{w: h.w, attrs: h.attrs, group: name}
+	return a
 }
 
 func mapLevel(l slog.Level) string {
@@ -112,13 +81,4 @@ func mapLevel(l slog.Level) string {
 	default:
 		return "debug"
 	}
-}
-
-// goroutineID returns a best-effort goroutine id by parsing the runtime stack header.
-func goroutineID() int {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	var id int
-	fmt.Sscanf(string(buf[:n]), "goroutine %d ", &id)
-	return id
 }

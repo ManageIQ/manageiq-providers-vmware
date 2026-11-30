@@ -26,19 +26,23 @@ func TestNew(t *testing.T) {
 		wantScheme    string
 		wantInsecure  bool
 		wantMaxWait   int32
+		wantPageSize  int32
 		wantBlacklist []string
 	}{
-		{name: "defaults", cfg: Config{}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60},
-		{name: "verify_ssl 1 verifies", cfg: Config{VerifySSL: 1}, wantScheme: "https", wantMaxWait: 60},
-		{name: "scheme override", cfg: Config{Scheme: "http"}, wantScheme: "http", wantInsecure: true, wantMaxWait: 60},
-		{name: "max wait override", cfg: Config{MaxWaitSecs: 5}, wantScheme: "https", wantInsecure: true, wantMaxWait: 5},
-		{name: "negative max wait falls back to default", cfg: Config{MaxWaitSecs: -1}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60},
+		{name: "defaults", cfg: Config{}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60, wantPageSize: 100},
+		{name: "verify_ssl 1 verifies", cfg: Config{VerifySSL: 1}, wantScheme: "https", wantMaxWait: 60, wantPageSize: 100},
+		{name: "scheme override", cfg: Config{Scheme: "http"}, wantScheme: "http", wantInsecure: true, wantMaxWait: 60, wantPageSize: 100},
+		{name: "max wait override", cfg: Config{MaxWaitSecs: 5}, wantScheme: "https", wantInsecure: true, wantMaxWait: 5, wantPageSize: 100},
+		{name: "negative max wait falls back to default", cfg: Config{MaxWaitSecs: -1}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60, wantPageSize: 100},
+		{name: "page size override", cfg: Config{PageSize: 25}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60, wantPageSize: 25},
+		{name: "negative page size falls back to default", cfg: Config{PageSize: -1}, wantScheme: "https", wantInsecure: true, wantMaxWait: 60, wantPageSize: 100},
 		{
 			name:          "blacklist is de-duplicated",
 			cfg:           Config{BlacklistedEventNames: []string{"B", "A", "B"}},
 			wantScheme:    "https",
 			wantInsecure:  true,
 			wantMaxWait:   60,
+			wantPageSize:  100,
 			wantBlacklist: []string{"A", "B"},
 		},
 	}
@@ -55,6 +59,9 @@ func TestNew(t *testing.T) {
 			}
 			if s.maxWaitSecs != tc.wantMaxWait {
 				t.Errorf("maxWaitSecs = %d, want %d", s.maxWaitSecs, tc.wantMaxWait)
+			}
+			if s.pageSize != tc.wantPageSize {
+				t.Errorf("pageSize = %d, want %d", s.pageSize, tc.wantPageSize)
 			}
 			got := make([]string, 0, len(s.blacklist))
 			for name := range s.blacklist {

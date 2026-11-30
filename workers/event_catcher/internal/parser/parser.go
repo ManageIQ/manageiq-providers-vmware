@@ -9,7 +9,6 @@ import (
 	"github.com/vmware/govmomi/vim25/types"
 )
 
-// Event is the parsed event published to the manageiq.ems topic.
 type Event struct {
 	EventType string          `json:"event_type"`
 	ChainID   int32           `json:"chain_id"`
@@ -30,10 +29,9 @@ type Event struct {
 	EmsID          json.RawMessage `json:"ems_id,omitempty"`
 }
 
-// Parse converts a govmomi BaseEvent into the published ManageIQ representation.
 func Parse(base types.BaseEvent) *Event {
 	e := base.GetEvent()
-	eventType, isTask := resolveEventType(base)
+	_, isTask := base.(*types.TaskEvent)
 
 	timestamp := ""
 	if !e.CreatedTime.IsZero() {
@@ -41,7 +39,7 @@ func Parse(base types.BaseEvent) *Event {
 	}
 
 	out := &Event{
-		EventType: eventType,
+		EventType: EventType(base),
 		ChainID:   e.ChainId,
 		IsTask:    isTask,
 		Source:    "VC",
@@ -55,42 +53,30 @@ func Parse(base types.BaseEvent) *Event {
 	}
 
 	out.parseVM(base, e)
-	out.parseHost(base, e)
+	if e.Host != nil {
+		out.HostName = e.Host.Name
+		out.HostEmsRef = e.Host.Host.Value
+	}
 
 	return out
 }
 
-func resolveEventType(base types.BaseEvent) (string, bool) {
-	e := base.GetEvent()
-	typeName := reflect.TypeOf(base).Elem().Name()
-
-	if taskEvent, ok := base.(*types.TaskEvent); ok {
-		return resolveTaskEventType(taskEvent), true
-	}
-
-	if eventEx, ok := base.(*types.EventEx); ok {
-		if strings.TrimSpace(eventEx.EventTypeId) != "" {
-			return eventEx.EventTypeId, false
+// EventType is the vim type name, except TaskEvent and EventEx which carry their own type.
+func EventType(base types.BaseEvent) string {
+	switch e := base.(type) {
+	case *types.TaskEvent:
+		return resolveTaskEventType(e)
+	case *types.EventEx:
+		if strings.TrimSpace(e.EventTypeId) != "" {
+			return e.EventTypeId
 		}
 	}
-
-	// Fallback if base is a generic Event
-	if typeName == "Event" && strings.TrimSpace(e.FullFormattedMessage) != "" {
-		return "Event", false
-	}
-
-	return typeName, false
+	return reflect.TypeOf(base).Elem().Name()
 }
 
 func resolveTaskEventType(event *types.TaskEvent) string {
-	name := ""
-	descID := ""
-	if event.Info.Name != "" {
-		name = event.Info.Name
-	}
-	if event.Info.DescriptionId != "" {
-		descID = event.Info.DescriptionId
-	}
+	name := event.Info.Name
+	descID := event.Info.DescriptionId
 
 	switch {
 	case name == "":
@@ -116,47 +102,32 @@ func resolveTaskEventType(event *types.TaskEvent) string {
 }
 
 func (e *Event) parseVM(base types.BaseEvent, evt *types.Event) {
-	// Source VM
 	if evt.Vm != nil {
 		e.VMEmsRef = evt.Vm.Vm.Value
-		if evt.Vm.Name != "" {
-			e.VMName = cgiUnescape(evt.Vm.Name)
-		}
+		e.VMName = cgiUnescape(evt.Vm.Name)
 	}
 
-	// Deploy / clone events with SrcTemplate or SourceVm
-	if deployed, ok := base.(*types.VmDeployedEvent); ok {
-		if deployed.SrcTemplate.Vm.Value != "" {
-			e.VMEmsRef = deployed.SrcTemplate.Vm.Value
-			e.VMName = cgiUnescape(deployed.SrcTemplate.Name)
+	switch ev := base.(type) {
+	case *types.VmDeployedEvent:
+		if ev.SrcTemplate.Vm.Value != "" {
+			e.VMEmsRef = ev.SrcTemplate.Vm.Value
+			e.VMName = cgiUnescape(ev.SrcTemplate.Name)
 		}
-	}
-
-	// Destination VM / Host
-	if beingCloned, ok := base.(*types.VmBeingClonedEvent); ok {
-		if beingCloned.DestName != "" {
-			e.DestVMName = beingCloned.DestName
+	case *types.VmBeingClonedEvent:
+		e.DestVMName = ev.DestName
+		if ev.DestHost.Host.Value != "" {
+			e.DestHostEmsRef = ev.DestHost.Host.Value
+			e.DestHostName = ev.DestHost.Name
 		}
-		if beingCloned.DestHost.Host.Value != "" {
-			e.DestHostEmsRef = beingCloned.DestHost.Host.Value
-			e.DestHostName = beingCloned.DestHost.Name
-		}
-	} else if beingMigrated, ok := base.(*types.VmBeingHotMigratedEvent); ok {
-		if beingMigrated.DestHost.Host.Value != "" {
-			e.DestHostEmsRef = beingMigrated.DestHost.Host.Value
-			e.DestHostName = beingMigrated.DestHost.Name
+	case *types.VmBeingHotMigratedEvent:
+		if ev.DestHost.Host.Value != "" {
+			e.DestHostEmsRef = ev.DestHost.Host.Value
+			e.DestHostName = ev.DestHost.Name
 		}
 	}
 }
 
-func (e *Event) parseHost(base types.BaseEvent, evt *types.Event) {
-	if evt.Host != nil {
-		e.HostName = evt.Host.Name
-		e.HostEmsRef = evt.Host.Host.Value
-	}
-}
-
-// cgiUnescape decodes vCenter CGI-encoded object names ('+' → space, %XX → byte).
+// cgiUnescape mimics Ruby's CGI.unescape: invalid escapes pass through literally.
 func cgiUnescape(s string) string {
 	s = strings.ReplaceAll(s, "+", " ")
 	if !strings.Contains(s, "%") {

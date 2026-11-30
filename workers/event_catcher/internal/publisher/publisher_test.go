@@ -14,8 +14,7 @@ import (
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/parser"
 )
 
-// testCAPEM is a self-signed certificate used only to exercise buildTLS PEM parsing.
-// It has no trust value; the CN is "test" and it expired quickly by design.
+// testCAPEM is a throwaway self-signed certificate; it only exercises PEM parsing.
 const testCAPEM = `-----BEGIN CERTIFICATE-----
 MIIC/zCCAeegAwIBAgIUYum9ICz8SIBQYNoM62tCFlOO05AwDQYJKoZIhvcNAQEL
 BQAwDzENMAsGA1UEAwwEdGVzdDAeFw0yNjEwMjMxNDEzNTNaFw0yNjEwMjQxNDEz
@@ -37,7 +36,6 @@ GTUe
 -----END CERTIFICATE-----
 `
 
-// TestEmsIDString covers numeric, quoted-string, and edge-case inputs.
 func TestEmsIDString(t *testing.T) {
 	cases := []struct {
 		raw  string
@@ -60,8 +58,6 @@ func TestEmsIDString(t *testing.T) {
 	}
 }
 
-// TestBuildSASL covers the empty default, all supported mechanisms (upper and
-// lower case), and an unsupported mechanism.
 func TestBuildSASL(t *testing.T) {
 	cases := []struct {
 		mechanism string
@@ -96,8 +92,6 @@ func TestBuildSASL(t *testing.T) {
 	}
 }
 
-// TestBuildTLS covers system-roots (no CA file), a valid PEM CA file, a
-// missing file, and a file containing no valid PEM certificates.
 func TestBuildTLS(t *testing.T) {
 	t.Run("no CA file uses system roots", func(t *testing.T) {
 		cfg, err := buildTLS("")
@@ -161,7 +155,6 @@ func TestSeedBrokers(t *testing.T) {
 	}
 }
 
-// TestPublishTimesOutOnSilentBroker uses a listener that accepts connections and never replies.
 func TestPublishTimesOutOnSilentBroker(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

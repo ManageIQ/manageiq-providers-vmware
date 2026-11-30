@@ -1,7 +1,4 @@
-// Package vim implements the vSphere layer: session management, event collector,
-// property filter, and the WaitForUpdatesEx loop.
-//
-// See README.md for the behavior being preserved.
+// Package vim is the vSphere layer: session, event collector and the WaitForUpdatesEx loop.
 package vim
 
 import (
@@ -12,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/vmware/govmomi/event"
 	"github.com/vmware/govmomi/property"
@@ -25,15 +23,13 @@ import (
 )
 
 const (
-	collectorPageSize  = 20
+	defaultPageSize    = 100
 	defaultMaxWaitSecs = 60
+	teardownTimeout    = 10 * time.Second
 )
 
-// EventHandler is called for every event extracted from a WaitForUpdatesEx response.
-// Returning a non-nil error stops the loop and causes Run to return that error.
 type EventHandler func(ctx context.Context, e *parser.Event) error
 
-// Session holds a live vSphere connection and drives the event loop.
 type Session struct {
 	scheme             string
 	host               string
@@ -43,26 +39,26 @@ type Session struct {
 	username, password string
 	emsID              []byte
 	blacklist          map[string]struct{}
+	pageSize           int32
 	maxWaitSecs        int32
 
 	log *slog.Logger
 
-	// OnBeat is called after every WaitForUpdatesEx return (including empty timeouts).
-	// Typically wired to (*heartbeat.Beater).Beat. nil is safe.
+	// OnBeat runs after every WaitForUpdatesEx return, including timeouts.
 	OnBeat func() error
 }
 
-// Config is the minimal connection config that Session needs from internal/config.
 type Config struct {
 	Host                  string
 	Port                  int
 	VerifySSL             int    // 0 → insecure, anything else → verify
-	CertificateAuthority  string // PEM text (not a path); empty → system roots
+	CertificateAuthority  string // PEM text, not a path; empty → system roots
 	Username, Password    string
-	EmsID                 []byte // raw JSON, e.g. "42"
+	EmsID                 []byte
 	BlacklistedEventNames []string
-	Scheme                string // overrides URL scheme; default "https"
-	MaxWaitSecs           int32  // overrides WaitForUpdatesEx MaxWaitSeconds; default 60
+	Scheme                string
+	PageSize              int32
+	MaxWaitSecs           int32
 }
 
 func New(cfg Config, log *slog.Logger) *Session {
@@ -73,6 +69,10 @@ func New(cfg Config, log *slog.Logger) *Session {
 	scheme := cfg.Scheme
 	if scheme == "" {
 		scheme = "https"
+	}
+	pageSize := cfg.PageSize
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
 	}
 	maxWait := cfg.MaxWaitSecs
 	if maxWait <= 0 {
@@ -88,13 +88,12 @@ func New(cfg Config, log *slog.Logger) *Session {
 		password:    cfg.Password,
 		emsID:       cfg.EmsID,
 		blacklist:   bl,
+		pageSize:    pageSize,
 		maxWaitSecs: maxWait,
 		log:         log,
 	}
 }
 
-// Run connects, subscribes to events, and loops until ctx is cancelled or a fatal error.
-// Teardown always runs on a fresh context so a cancelled ctx does not block cleanup.
 func (s *Session) Run(ctx context.Context, onEvent EventHandler) error {
 	vimClient, sm, err := s.connect(ctx)
 	if err != nil {
@@ -105,7 +104,9 @@ func (s *Session) Run(ctx context.Context, onEvent EventHandler) error {
 	var collector *event.HistoryCollector
 
 	defer func() {
-		bg := context.Background()
+		// ctx is usually cancelled by now, so teardown needs its own context.
+		bg, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+		defer cancel()
 		if filter != nil {
 			if err := filter.Destroy(bg); err != nil {
 				s.log.Warn("DestroyPropertyFilter failed", "err", err)
@@ -126,7 +127,7 @@ func (s *Session) Run(ctx context.Context, onEvent EventHandler) error {
 	if err != nil {
 		return fmt.Errorf("CreateCollectorForEvents: %w", err)
 	}
-	if err := collector.SetPageSize(ctx, collectorPageSize); err != nil {
+	if err := collector.SetPageSize(ctx, s.pageSize); err != nil {
 		return fmt.Errorf("SetCollectorPageSize: %w", err)
 	}
 
@@ -187,34 +188,19 @@ func (s *Session) loop(
 
 		version = res.Returnval.Version
 
-		if err := s.handleUpdateSet(ctx, res.Returnval, onEvent); err != nil {
-			return err
-		}
-	}
-}
-
-func (s *Session) handleUpdateSet(ctx context.Context, us *types.UpdateSet, onEvent EventHandler) error {
-	for _, fs := range us.FilterSet {
-		for _, obj := range fs.ObjectSet {
-			if err := s.handleObjectUpdate(ctx, obj, onEvent); err != nil {
-				return err
+		for _, fs := range res.Returnval.FilterSet {
+			for _, obj := range fs.ObjectSet {
+				if obj.Kind != types.ObjectUpdateKindModify && obj.Kind != types.ObjectUpdateKindEnter {
+					continue
+				}
+				for _, cs := range obj.ChangeSet {
+					if err := s.handleChange(ctx, cs, onEvent); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
-	return nil
-}
-
-func (s *Session) handleObjectUpdate(ctx context.Context, obj types.ObjectUpdate, onEvent EventHandler) error {
-	if obj.Kind != types.ObjectUpdateKindModify && obj.Kind != types.ObjectUpdateKindEnter {
-		return nil
-	}
-
-	for _, cs := range obj.ChangeSet {
-		if err := s.handleChange(ctx, cs, onEvent); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Session) handleChange(ctx context.Context, cs types.PropertyChange, onEvent EventHandler) error {
@@ -222,24 +208,19 @@ func (s *Session) handleChange(ctx context.Context, cs types.PropertyChange, onE
 		return nil
 	}
 
-	// The initial update assigns the whole page as an ArrayOfEvent.
 	var events []types.BaseEvent
 	if page, ok := cs.Val.(types.ArrayOfEvent); ok {
 		events = page.Event
 	} else if evt, ok := asBaseEvent(cs.Val); ok {
 		events = []types.BaseEvent{evt}
-	} else {
-		return nil
 	}
 
-	for _, rawEvt := range events {
-		evt := parser.Parse(rawEvt)
-		evt.EmsID = s.emsID
-
-		if s.isBlacklisted(rawEvt, evt.EventType) {
+	for _, raw := range events {
+		if s.isBlacklisted(raw) {
 			continue
 		}
-
+		evt := parser.Parse(raw)
+		evt.EmsID = s.emsID
 		if err := onEvent(ctx, evt); err != nil {
 			return err
 		}
@@ -247,18 +228,20 @@ func (s *Session) handleChange(ctx context.Context, cs types.PropertyChange, onE
 	return nil
 }
 
-// isBlacklisted matches either the resolved event type or the raw vim type name (e.g. "EventEx").
-func (s *Session) isBlacklisted(raw types.BaseEvent, resolvedType string) bool {
-	if _, ok := s.blacklist[resolvedType]; ok {
+// isBlacklisted matches the resolved event type or the raw vim type name (e.g. "EventEx").
+func (s *Session) isBlacklisted(raw types.BaseEvent) bool {
+	if len(s.blacklist) == 0 {
+		return false
+	}
+	if _, ok := s.blacklist[parser.EventType(raw)]; ok {
 		return true
 	}
 	_, ok := s.blacklist[reflect.Indirect(reflect.ValueOf(raw)).Type().Name()]
 	return ok
 }
 
-// asBaseEvent converts a nested-change value to a types.BaseEvent. vCenter sends these as plain
-// structs (types.UserLoginSessionEvent), but BaseEvent is implemented on the pointer type, so a
-// plain type assertion fails. It returns false for nil and for anything that is not an event.
+// asBaseEvent exists because vCenter sends nested events as plain structs, while BaseEvent is
+// implemented on the pointer type.
 func asBaseEvent(v any) (types.BaseEvent, bool) {
 	if e, ok := v.(types.BaseEvent); ok {
 		return e, true

@@ -20,7 +20,6 @@ const (
 	errNoMessage = "messaging configuration is missing"
 )
 
-// validDoc returns a mutatable stdin document; tests modify only the fields they care about.
 func validDoc() map[string]any {
 	return map[string]any{
 		"messaging": map[string]any{
@@ -34,8 +33,7 @@ func validDoc() map[string]any {
 		"settings": map[string]any{
 			"ems": map[string]any{
 				"ems_vmware": map[string]any{
-					"blacklisted_event_names":   []string{"UserLoginSessionEvent"},
-					"minimum_supported_version": "6.0",
+					"blacklisted_event_names": []string{"UserLoginSessionEvent"},
 				},
 			},
 			"worker_settings": map[string]any{"heartbeat_timeout": 90},
@@ -85,7 +83,8 @@ func TestParse_FullDocument(t *testing.T) {
 	// A realistic payload as written by core: extra attributes ("name", "zone") that must be
 	// ignored, a console endpoint and a metrics authentication that must not be selected,
 	// and a child NetworkManager that must be skipped. heartbeat_timeout is deliberately not
-	// the default so the test fails if the value is ignored.
+	// the default so the test fails if the value is ignored. minimum_supported_version is present
+	// (as core sends it, as a number in some cases) and must be ignored without breaking parsing.
 	const ca = "-----BEGIN CERTIFICATE-----\nMIIBkDCB+aADAgECAgEBMA0GCSqGSIb3DQEBCwUAMBMxETAPBgNVBAMMCHZjYS1yb290\n-----END CERTIFICATE-----\n"
 	doc := `{
 	  "messaging": {
@@ -102,10 +101,11 @@ func TestParse_FullDocument(t *testing.T) {
 	    "ems": {
 	      "ems_vmware": {
 	        "blacklisted_event_names": ["UserLoginSessionEvent", "EventEx"],
-	        "minimum_supported_version": "7.0"
+	        "minimum_supported_version": 7
 	      }
 	    },
-	    "worker_settings": {"heartbeat_timeout": 60}
+	    "log": {"level_vim": "warn"},
+	    "worker_settings": {"heartbeat_timeout": 60, "ems_event_page_size": 50, "ems_event_max_wait": 30}
 	  },
 	  "ems": [
 	    {
@@ -158,9 +158,11 @@ func TestParse_FullDocument(t *testing.T) {
 			Password:             "VMwareAdminPassword123!",
 		},
 		Settings: config.Settings{
-			HeartbeatTimeout:        60,
-			BlacklistedEventNames:   []string{"UserLoginSessionEvent", "EventEx"},
-			MinimumSupportedVersion: "7.0",
+			HeartbeatTimeout:      60,
+			BlacklistedEventNames: []string{"UserLoginSessionEvent", "EventEx"},
+			EventPageSize:         50,
+			EventMaxWait:          30,
+			LogLevel:              "warn",
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -497,25 +499,12 @@ func TestParse_MessagingShapes(t *testing.T) {
 	}
 }
 
-// Core's normalize_settings! turns numeric-looking strings ("7.0") into numbers before sending
-// them on stdin, so minimum_supported_version arrives as a JSON number.
-func TestParse_MinimumSupportedVersionAsNumber(t *testing.T) {
-	doc := `{
-	  "messaging": {"protocol": "Kafka", "host": "localhost", "port": 9092},
-	  "settings": {"ems": {"ems_vmware": {"minimum_supported_version": 7}}},
-	  "ems": [{
-	    "type": "` + vcenterType + `",
-	    "id": 1,
-	    "endpoints": [{"role": "default", "hostname": "vcenter.example.com", "port": 443}],
-	    "authentications": [{"authtype": "default", "userid": "u", "password": "p"}]
-	  }]
-	}`
+func TestParse_VimSettingsDefaultToZero(t *testing.T) {
+	d := validDoc()
+	delete(d["settings"].(map[string]any), "worker_settings")
 
-	got, err := config.Parse(strings.NewReader(doc))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Settings.MinimumSupportedVersion != "7" {
-		t.Errorf("MinimumSupportedVersion = %q, want %q", got.Settings.MinimumSupportedVersion, "7")
+	got := mustParse(t, d).Settings
+	if got.EventPageSize != 0 || got.EventMaxWait != 0 || got.LogLevel != "" {
+		t.Errorf("got page=%d wait=%d level=%q, want zero values", got.EventPageSize, got.EventMaxWait, got.LogLevel)
 	}
 }

@@ -1,5 +1,4 @@
-// Package config parses the JSON document written to stdin by ManageIQ core before exec'ing
-// the worker. See README.md for the shape of the document.
+// Package config parses the JSON document core writes to stdin; see README.md.
 package config
 
 import (
@@ -10,19 +9,16 @@ import (
 	"sort"
 )
 
-// Config is the parsed, validated configuration for the event catcher.
 type Config struct {
 	Messaging *Messaging
 	EMS       EMS
 	Settings  Settings
 }
 
-// Messaging holds the Kafka broker connection details parsed from the "messaging" key.
 type Messaging struct {
 	Protocol string
 	Host     string
-	// Hosts is the optional "hosts" list. When non-empty it takes precedence over Host, as in
-	// manageiq-messaging. All entries share Port.
+	// Hosts takes precedence over Host; all entries share Port.
 	Hosts    []string
 	Port     int
 	Username string
@@ -32,21 +28,18 @@ type Messaging struct {
 	CAFile        string
 	SASLMechanism string
 
-	// Unknown lists the unsupported keys that were present (sorted, names only). The Ruby gem
-	// passed these straight to librdkafka; this worker cannot honor them.
+	// Unknown lists unsupported keys (names only; values may be secrets).
 	Unknown []string
 }
 
-// messagingKeys are the keys that are read, plus "encoding", which is deliberately ignored
-// because the worker always publishes JSON.
+// messagingKeys are the keys that are read, plus "encoding", which is ignored (always JSON).
 var messagingKeys = map[string]bool{
 	"protocol": true, "host": true, "hosts": true, "port": true, "username": true, "password": true,
 	"ssl": true, "ca_file": true, "sasl_mechanism": true, "encoding": true,
 	"sasl.username": true, "sasl.password": true, "sasl.mechanism": true, "ssl.ca.location": true,
 }
 
-// UnmarshalJSON reads the messaging hash, preferring the librdkafka-style keys over the
-// friendly ones when both are present, and records unsupported keys in Unknown.
+// UnmarshalJSON prefers the librdkafka-style keys over the friendly ones when both are present.
 func (m *Messaging) UnmarshalJSON(data []byte) error {
 	var kv map[string]json.RawMessage
 	if err := json.Unmarshal(data, &kv); err != nil {
@@ -78,7 +71,7 @@ func (m *Messaging) UnmarshalJSON(data []byte) error {
 		}
 	}
 
-	// The gem does Array(options[:hosts]), so a bare string is accepted as a one-element list.
+	// A bare string is accepted as a one-element list, as the gem does.
 	if v, ok := kv["hosts"]; ok && string(v) != "null" {
 		if err := json.Unmarshal(v, &m.Hosts); err != nil {
 			var one string
@@ -98,9 +91,8 @@ func (m *Messaging) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// EMS is the selected provider entry, with the default endpoint and authentication resolved.
 type EMS struct {
-	ID   json.RawMessage // left raw so it can be forwarded verbatim to parser.Event.EmsID
+	ID   json.RawMessage // forwarded verbatim to parser.Event.EmsID
 	Host string
 	Port int
 
@@ -110,11 +102,12 @@ type EMS struct {
 	Password             string
 }
 
-// Settings holds the values read from the "settings" block.
 type Settings struct {
-	HeartbeatTimeout        int // seconds
-	BlacklistedEventNames   []string
-	MinimumSupportedVersion string
+	HeartbeatTimeout      int
+	BlacklistedEventNames []string
+	EventPageSize         int32
+	EventMaxWait          int32
+	LogLevel              string
 }
 
 const defaultHeartbeatTimeout = 120
@@ -127,6 +120,7 @@ type raw struct {
 
 type rawSettings struct {
 	EMS            rawEMSSettings    `json:"ems"`
+	Log            rawLogSettings    `json:"log"`
 	WorkerSettings rawWorkerSettings `json:"worker_settings"`
 }
 
@@ -135,30 +129,17 @@ type rawEMSSettings struct {
 }
 
 type rawEMSVmwareSettings struct {
-	BlacklistedEventNames   []string   `json:"blacklisted_event_names"`
-	MinimumSupportedVersion flexString `json:"minimum_supported_version"`
+	BlacklistedEventNames []string `json:"blacklisted_event_names"`
 }
 
-// flexString accepts a JSON string or number. Core's normalize_settings! converts numeric-looking
-// strings such as "7.0" into integers before sending them on stdin.
-type flexString string
-
-func (f *flexString) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err == nil {
-		*f = flexString(s)
-		return nil
-	}
-	var n json.Number
-	if err := json.Unmarshal(data, &n); err != nil {
-		return err
-	}
-	*f = flexString(n.String())
-	return nil
+type rawLogSettings struct {
+	LevelVim string `json:"level_vim"`
 }
 
 type rawWorkerSettings struct {
-	HeartbeatTimeout int `json:"heartbeat_timeout"`
+	HeartbeatTimeout int   `json:"heartbeat_timeout"`
+	EventPageSize    int32 `json:"ems_event_page_size"`
+	EventMaxWait     int32 `json:"ems_event_max_wait"`
 }
 
 type rawEMS struct {
@@ -182,7 +163,6 @@ type rawAuthentication struct {
 	Password string `json:"password"`
 }
 
-// Parse reads and validates the JSON configuration document from r (normally os.Stdin).
 func Parse(r io.Reader) (*Config, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -191,7 +171,7 @@ func Parse(r io.Reader) (*Config, error) {
 
 	var doc raw
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("Invalid argument format")
+		return nil, errors.New("Invalid argument format")
 	}
 
 	cfg := &Config{}
@@ -202,7 +182,7 @@ func Parse(r io.Reader) (*Config, error) {
 	}
 	var msg Messaging
 	if err := json.Unmarshal(doc.Messaging, &msg); err != nil {
-		return nil, fmt.Errorf("Invalid argument format")
+		return nil, errors.New("Invalid argument format")
 	}
 	if msg.Host == "" && len(msg.Hosts) == 0 {
 		return nil, errors.New("messaging.host is missing")
@@ -222,11 +202,8 @@ func Parse(r io.Reader) (*Config, error) {
 
 const (
 	vmwareEMSType = "ManageIQ::Providers::Vmware::InfraManager"
-
-	// defaultRole is the primary vCenter API role; ignore the "console" (VMRC) role also present.
-	defaultRole = "default"
-
-	defaultPort = 443
+	defaultRole   = "default" // as opposed to the "console" (VMRC) role
+	defaultPort   = 443
 )
 
 func selectEMS(entries []rawEMS) (*EMS, error) {
@@ -255,8 +232,7 @@ func newEMS(entry rawEMS) (*EMS, error) {
 		out.Port = defaultPort
 	}
 
-	// Credentials are optional here: a missing default authentication is not a config error,
-	// it surfaces as a login failure when the worker connects.
+	// Missing credentials surface as a login failure, not a config error.
 	if auth, ok := findAuthentication(entry.Authentications, defaultRole); ok {
 		out.Username = auth.Username
 		out.Password = auth.Password
@@ -289,8 +265,10 @@ func parseSettings(s rawSettings) Settings {
 		hb = defaultHeartbeatTimeout
 	}
 	return Settings{
-		HeartbeatTimeout:        hb,
-		BlacklistedEventNames:   s.EMS.EMSVmware.BlacklistedEventNames,
-		MinimumSupportedVersion: string(s.EMS.EMSVmware.MinimumSupportedVersion),
+		HeartbeatTimeout:      hb,
+		BlacklistedEventNames: s.EMS.EMSVmware.BlacklistedEventNames,
+		EventPageSize:         s.WorkerSettings.EventPageSize,
+		EventMaxWait:          s.WorkerSettings.EventMaxWait,
+		LogLevel:              s.Log.LevelVim,
 	}
 }

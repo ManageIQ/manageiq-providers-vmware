@@ -1,7 +1,4 @@
-// Command event_catcher is the Go implementation of the VMware infra manager event catcher.
-//
-// ManageIQ core execs this binary (workers/event_catcher/worker) with a JSON document on stdin; see
-// README.md.
+// Command event_catcher is the VMware infra manager event catcher; see README.md.
 package main
 
 import (
@@ -12,12 +9,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/config"
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/heartbeat"
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/logging"
-	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/parser"
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/publisher"
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/vim"
 )
@@ -35,7 +30,7 @@ func run() int {
 		return 1
 	}
 
-	log := logging.New()
+	log := logging.New(logging.ParseLevel(cfg.Settings.LogLevel))
 	slog.SetDefault(log)
 
 	log.Info(logging.Msg("starting"),
@@ -48,13 +43,11 @@ func run() int {
 		"names", strings.Join(cfg.Settings.BlacklistedEventNames, ","),
 	)
 
-	// Core sends "Kafka" (see MiqQueue.messaging_client_options).
 	if !strings.EqualFold(cfg.Messaging.Protocol, "kafka") {
 		fmt.Fprintf(os.Stderr, "unsupported messaging protocol %q: only \"Kafka\" is supported\n", cfg.Messaging.Protocol)
 		return 1
 	}
 	if len(cfg.Messaging.Unknown) > 0 {
-		// Names only: values may be secrets.
 		log.Warn(logging.Msg("ignoring unsupported messaging settings"),
 			"keys", strings.Join(cfg.Messaging.Unknown, ","))
 	}
@@ -96,6 +89,8 @@ func run() int {
 		Password:              cfg.EMS.Password,
 		EmsID:                 cfg.EMS.ID,
 		BlacklistedEventNames: cfg.Settings.BlacklistedEventNames,
+		PageSize:              cfg.Settings.EventPageSize,
+		MaxWaitSecs:           cfg.Settings.EventMaxWait,
 	}, log)
 	sess.OnBeat = hb.Beat
 
@@ -105,10 +100,10 @@ func run() int {
 
 	exitCode := mainLoop(ctx, log, sess, pub)
 
-	// Cleanup on a fresh context — the main ctx may already be cancelled.
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	cleanup(cleanupCtx, log, hb)
+	if err := hb.Stopping(); err != nil {
+		log.Warn(logging.Msg("sd_notify STOPPING failed"), "err", err)
+	}
+	log.Info(logging.Msg("stopped"))
 
 	return exitCode
 }
@@ -119,25 +114,12 @@ func setproctitle() {
 	}
 }
 
-// shutdownTimeout is how long cleanup has after a signal.
-const shutdownTimeout = 10 * time.Second
-
 func mainLoop(ctx context.Context, log *slog.Logger, sess *vim.Session, pub publisher.Publisher) int {
 	log.Info(logging.Msg("collecting events"))
 
-	err := sess.Run(ctx, func(ctx context.Context, e *parser.Event) error {
-		return pub.Publish(ctx, e)
-	})
-	if err != nil {
+	if err := sess.Run(ctx, pub.Publish); err != nil {
 		log.Error(logging.Msg("event loop error"), "err", err)
 		return 1
 	}
 	return 0
-}
-
-func cleanup(_ context.Context, log *slog.Logger, hb *heartbeat.Beater) {
-	if err := hb.Stopping(); err != nil {
-		log.Warn(logging.Msg("sd_notify STOPPING failed"), "err", err)
-	}
-	log.Info(logging.Msg("stopped"))
 }

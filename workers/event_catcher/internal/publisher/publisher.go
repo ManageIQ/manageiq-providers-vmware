@@ -1,18 +1,6 @@
-// Package publisher publishes parsed ManageIQ events to a Kafka topic using franz-go.
+// Package publisher publishes events to the manageiq.ems Kafka topic; see README.md.
 //
-// Wire format (from manageiq-messaging 2.2.0):
-//   - topic:    manageiq.ems
-//   - key:      none
-//   - headers:  sender=<ems_id>, event_type=<event_type>, encoding=json
-//   - body:     JSON-encoded parser.Event
-//   - client.id: vmware-event-catcher-<ems_id>
-//
-// Auth: SASL PLAIN (default), SCRAM-SHA-256, SCRAM-SHA-512.
-// TLS: only when Config.SSL is true; otherwise plaintext (SASL credentials are not sent).
-// Idempotent writes are disabled (franz-go enables them by default; the broker may lack the ACL).
-// Each Publish call is synchronous and times out after deliveryTimeout.
-//
-// See README.md "Kafka Wire Format".
+// As in manageiq-messaging, SASL is only used with TLS; without SSL credentials are not sent.
 package publisher
 
 import (
@@ -37,16 +25,13 @@ import (
 
 const topic = "manageiq.ems"
 
-// deliveryTimeout matches the 60s default wait on an rdkafka delivery handle.
 var deliveryTimeout = 60 * time.Second
 
-// Publisher is the interface the event loop calls.
 type Publisher interface {
 	Publish(ctx context.Context, e *parser.Event) error
 	Close()
 }
 
-// Config holds the Kafka connection details sourced from config.Messaging.
 type Config struct {
 	Host          string
 	Hosts         []string
@@ -59,10 +44,9 @@ type Config struct {
 	EmsID         []byte
 }
 
-// KafkaPublisher is the live Kafka publisher.
 type KafkaPublisher struct {
 	client *kgo.Client
-	emsID  string
+	emsID  []byte
 	log    *slog.Logger
 }
 
@@ -78,14 +62,13 @@ func seedBrokers(cfg Config) []string {
 	return seeds
 }
 
-// New creates a KafkaPublisher and opens the connection to the broker.
 func New(cfg Config, log *slog.Logger) (*KafkaPublisher, error) {
 	emsID := emsIDString(cfg.EmsID)
 
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(seedBrokers(cfg)...),
 		kgo.ClientID(fmt.Sprintf("vmware-event-catcher-%s", emsID)),
-		kgo.DefaultProduceTopic(topic),
+		// The broker may not grant the ACL that franz-go's default idempotent writes need.
 		kgo.DisableIdempotentWrite(),
 		kgo.RecordDeliveryTimeout(deliveryTimeout),
 	}
@@ -109,10 +92,9 @@ func New(cfg Config, log *slog.Logger) (*KafkaPublisher, error) {
 		return nil, fmt.Errorf("kafka NewClient: %w", err)
 	}
 
-	return &KafkaPublisher{client: client, emsID: emsID, log: log}, nil
+	return &KafkaPublisher{client: client, emsID: []byte(emsID), log: log}, nil
 }
 
-// Publish JSON-encodes e and produces a single record to the manageiq.ems topic.
 func (p *KafkaPublisher) Publish(ctx context.Context, e *parser.Event) error {
 	body, err := json.Marshal(e)
 	if err != nil {
@@ -123,9 +105,9 @@ func (p *KafkaPublisher) Publish(ctx context.Context, e *parser.Event) error {
 		Topic: topic,
 		Value: body,
 		Headers: []kgo.RecordHeader{
-			{Key: "sender", Value: []byte(p.emsID)},
+			{Key: "sender", Value: p.emsID},
 			{Key: "event_type", Value: []byte(e.EventType)},
-			{Key: "encoding", Value: []byte("json")},
+			{Key: "encoding", Value: encodingJSON},
 		},
 	}
 
@@ -142,7 +124,8 @@ func (p *KafkaPublisher) Close() {
 	p.client.Close()
 }
 
-// buildTLS builds the TLS config; caFile is a PEM CA file path, empty means system roots.
+var encodingJSON = []byte("json")
+
 func buildTLS(caFile string) (*tls.Config, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile == "" {
@@ -160,7 +143,6 @@ func buildTLS(caFile string) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-// buildSASL returns the SASL mechanism; defaults to "PLAIN", supports SCRAM-SHA-256/512.
 func buildSASL(mechanism, username, password string) (sasl.Mechanism, error) {
 	if mechanism == "" {
 		mechanism = "PLAIN"
@@ -186,8 +168,6 @@ func buildSASL(mechanism, username, password string) (sasl.Mechanism, error) {
 	}
 }
 
-// emsIDString converts a raw JSON EMS id (e.g. json.RawMessage("42")) to a plain string.
-// Quoted strings are unquoted; bare numbers are returned as-is.
 func emsIDString(raw []byte) string {
 	s := string(raw)
 	if unquoted, err := strconv.Unquote(s); err == nil {

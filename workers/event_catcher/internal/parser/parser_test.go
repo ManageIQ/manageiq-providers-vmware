@@ -22,8 +22,6 @@ func hostArg(name, ref string) *types.HostEventArgument {
 	}
 }
 
-// TestParseEventType verifies that the correct EventType and IsTask values are
-// produced for the three distinct event categories.
 func TestParseEventType(t *testing.T) {
 	t.Run("standard event uses struct type name", func(t *testing.T) {
 		p := parser.Parse(&types.VmPoweredOnEvent{})
@@ -50,7 +48,6 @@ func TestParseEventType(t *testing.T) {
 	})
 }
 
-// TestResolveTaskEventType covers every branch of resolveTaskEventType via TaskEvent inputs.
 func TestResolveTaskEventType(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -127,7 +124,6 @@ func TestResolveTaskEventType(t *testing.T) {
 	}
 }
 
-// TestParseTimestamp verifies UTC formatting and the zero-time edge case.
 func TestParseTimestamp(t *testing.T) {
 	t.Run("non-zero time is formatted as UTC", func(t *testing.T) {
 		evt := &types.VmPoweredOnEvent{}
@@ -146,7 +142,6 @@ func TestParseTimestamp(t *testing.T) {
 	})
 }
 
-// TestParseUsername verifies the username omit-if-blank behaviour.
 func TestParseUsername(t *testing.T) {
 	t.Run("non-blank username is set", func(t *testing.T) {
 		evt := &types.VmPoweredOnEvent{}
@@ -167,8 +162,6 @@ func TestParseUsername(t *testing.T) {
 	})
 }
 
-// TestParseVM covers VM ref/name extraction including CGI decoding, the
-// SrcTemplate override for VmDeployedEvent, and dest fields for clone/migrate.
 func TestParseVM(t *testing.T) {
 	t.Run("standard event extracts VM ref and CGI-decodes name", func(t *testing.T) {
 		evt := &types.VmPoweredOnEvent{}
@@ -235,7 +228,6 @@ func TestParseVM(t *testing.T) {
 	})
 }
 
-// TestParseHost verifies that host name and ref are extracted from the base event.
 func TestParseHost(t *testing.T) {
 	evt := &types.VmPoweredOnEvent{}
 	evt.Host = hostArg("esx1", "host-456")

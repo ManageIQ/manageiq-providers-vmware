@@ -12,7 +12,6 @@ import (
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/heartbeat"
 )
 
-// clearEnv clears both heartbeat env vars and restores them after the test.
 func clearEnv(t *testing.T) {
 	t.Helper()
 	old := map[string]string{
@@ -32,9 +31,7 @@ func clearEnv(t *testing.T) {
 	})
 }
 
-// listenUnixgram opens a unixgram socket and returns it.
-// It uses os.MkdirTemp with a short prefix to stay within macOS's 104-byte
-// unix socket path limit, which t.TempDir() can exceed when the test name is long.
+// Short temp path: macOS limits unix socket paths to 104 bytes, which t.TempDir() can exceed.
 func listenUnixgram(t *testing.T) (net.PacketConn, string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "hb")
@@ -51,7 +48,6 @@ func listenUnixgram(t *testing.T) (net.PacketConn, string) {
 	return pc, sockPath
 }
 
-// recvDatagram reads one datagram from pc and returns it as a string.
 func recvDatagram(t *testing.T, pc net.PacketConn) string {
 	t.Helper()
 	buf := make([]byte, 256)
@@ -63,7 +59,6 @@ func recvDatagram(t *testing.T, pc net.PacketConn) string {
 	return string(buf[:n])
 }
 
-// TestBeatFileMode covers the file-mode behaviour of Beat.
 func TestBeatFileMode(t *testing.T) {
 	t.Run("writes now+timeout epoch to the heartbeat file", func(t *testing.T) {
 		clearEnv(t)
@@ -152,7 +147,6 @@ func TestBeatFileMode(t *testing.T) {
 	})
 }
 
-// TestNoopMode verifies that all three methods succeed silently when no env vars are set.
 func TestNoopMode(t *testing.T) {
 	clearEnv(t)
 	b := heartbeat.New(120)
@@ -167,7 +161,6 @@ func TestNoopMode(t *testing.T) {
 	}
 }
 
-// TestSDNotifyMode verifies that each method sends the correct sd_notify datagram.
 func TestSDNotifyMode(t *testing.T) {
 	signals := []struct {
 		name string
@@ -196,8 +189,6 @@ func TestSDNotifyMode(t *testing.T) {
 	}
 }
 
-// TestNewEnvPriority verifies that NOTIFY_SOCKET takes precedence over
-// WORKER_HEARTBEAT_FILE when both are set.
 func TestNewEnvPriority(t *testing.T) {
 	clearEnv(t)
 	pc, sockPath := listenUnixgram(t)

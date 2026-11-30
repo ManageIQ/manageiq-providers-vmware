@@ -3,6 +3,7 @@ package logging_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"strings"
@@ -11,8 +12,6 @@ import (
 	"github.com/ManageIQ/manageiq-providers-vmware/workers/event_catcher/internal/logging"
 )
 
-// TestMapLevel verifies the slog.Level → ManageIQ level string mapping,
-// including boundary values.
 func TestMapLevel(t *testing.T) {
 	cases := []struct {
 		level slog.Level
@@ -36,7 +35,7 @@ func TestMapLevel(t *testing.T) {
 			os.Setenv("CONTAINER", "1")
 			t.Cleanup(func() { os.Unsetenv("CONTAINER") })
 
-			log := logging.NewWithWriter(&buf)
+			log := logging.NewWithWriter(&buf, slog.LevelDebug)
 			log.Log(nil, tc.level, "probe") //nolint:staticcheck // nil ctx is fine for slog
 			var wire map[string]interface{}
 			if err := json.Unmarshal(buf.Bytes(), &wire); err != nil {
@@ -49,14 +48,12 @@ func TestMapLevel(t *testing.T) {
 	}
 }
 
-// TestJSONHandlerFields verifies that every required ManageIQ JSON field is
-// present in the output and has the right type.
 func TestJSONHandlerFields(t *testing.T) {
 	os.Setenv("CONTAINER", "1")
 	t.Cleanup(func() { os.Unsetenv("CONTAINER") })
 
 	var buf bytes.Buffer
-	log := logging.NewWithWriter(&buf)
+	log := logging.NewWithWriter(&buf, slog.LevelDebug)
 	log.Info("hello world", "key", "value")
 
 	var wire map[string]interface{}
@@ -97,21 +94,36 @@ func TestJSONHandlerFields(t *testing.T) {
 		}
 	})
 
-	t.Run("tid is a positive number", func(t *testing.T) {
-		tid, ok := wire["tid"].(float64)
-		if !ok || tid <= 0 {
-			t.Errorf("tid = %v, want positive number", wire["tid"])
+	t.Run("tid mirrors pid", func(t *testing.T) {
+		if wire["tid"] != wire["pid"] {
+			t.Errorf("tid = %v, want pid %v", wire["tid"], wire["pid"])
 		}
 	})
 }
 
-// TestJSONHandlerWithAttrs verifies that attrs added via logger.With appear in output.
+// Errors must be rendered as text; encoding/json marshals a bare error value as {}.
+func TestJSONHandlerErrorValue(t *testing.T) {
+	os.Setenv("CONTAINER", "1")
+	t.Cleanup(func() { os.Unsetenv("CONTAINER") })
+
+	var buf bytes.Buffer
+	logging.NewWithWriter(&buf, slog.LevelDebug).Error("failed", "err", errors.New("boom"))
+
+	var wire map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &wire); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if got, _ := wire["err"].(string); got != "boom" {
+		t.Errorf("err = %v, want %q", wire["err"], "boom")
+	}
+}
+
 func TestJSONHandlerWithAttrs(t *testing.T) {
 	os.Setenv("CONTAINER", "1")
 	t.Cleanup(func() { os.Unsetenv("CONTAINER") })
 
 	var buf bytes.Buffer
-	log := logging.NewWithWriter(&buf).With("ems_id", "42")
+	log := logging.NewWithWriter(&buf, slog.LevelDebug).With("ems_id", "42")
 	log.Info("test")
 
 	var wire map[string]interface{}
@@ -123,14 +135,54 @@ func TestJSONHandlerWithAttrs(t *testing.T) {
 	}
 }
 
-// TestNewHandlerEnvSwitch verifies CONTAINER produces JSON and its absence produces text.
+func TestParseLevel(t *testing.T) {
+	cases := []struct {
+		name string
+		want slog.Level
+	}{
+		{"debug", slog.LevelDebug},
+		{"info", slog.LevelInfo},
+		{"warn", slog.LevelWarn},
+		{"WARN", slog.LevelWarn},
+		{"error", slog.LevelError},
+		{"fatal", slog.LevelError + 4},
+		{"unknown", slog.LevelError + 4},
+		{"", slog.LevelInfo},
+		{"bogus", slog.LevelInfo},
+	}
+	for _, tc := range cases {
+		if got := logging.ParseLevel(tc.name); got != tc.want {
+			t.Errorf("ParseLevel(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestNewLevelFilter(t *testing.T) {
+	for _, container := range []string{"1", ""} {
+		t.Run("CONTAINER="+container, func(t *testing.T) {
+			os.Setenv("CONTAINER", container)
+			t.Cleanup(func() { os.Unsetenv("CONTAINER") })
+
+			var buf bytes.Buffer
+			log := logging.NewWithWriter(&buf, slog.LevelWarn)
+			log.Info("hidden")
+			log.Warn("shown")
+
+			out := buf.String()
+			if strings.Contains(out, "hidden") || !strings.Contains(out, "shown") {
+				t.Errorf("unexpected output %q", out)
+			}
+		})
+	}
+}
+
 func TestNewHandlerEnvSwitch(t *testing.T) {
 	t.Run("CONTAINER set produces JSON output", func(t *testing.T) {
 		os.Setenv("CONTAINER", "1")
 		t.Cleanup(func() { os.Unsetenv("CONTAINER") })
 
 		var buf bytes.Buffer
-		logging.NewWithWriter(&buf).Info("json-mode")
+		logging.NewWithWriter(&buf, slog.LevelDebug).Info("json-mode")
 		if !json.Valid(buf.Bytes()) {
 			t.Errorf("expected valid JSON, got %q", buf.String())
 		}
@@ -139,14 +191,13 @@ func TestNewHandlerEnvSwitch(t *testing.T) {
 	t.Run("CONTAINER unset produces text output", func(t *testing.T) {
 		os.Unsetenv("CONTAINER")
 		var buf bytes.Buffer
-		logging.NewWithWriter(&buf).Info("text-mode")
+		logging.NewWithWriter(&buf, slog.LevelDebug).Info("text-mode")
 		if json.Valid(bytes.TrimSpace(buf.Bytes())) {
 			t.Errorf("expected text output, got JSON: %q", buf.String())
 		}
 	})
 }
 
-// TestMsg verifies the MIQ prefix is prepended.
 func TestMsg(t *testing.T) {
 	got := logging.Msg("starting")
 	if !strings.HasPrefix(got, "MIQ(") {
